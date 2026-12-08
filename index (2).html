@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Regla AR</title>
+<style>
+:root{--tape:#ffd43b;--ink:#17202a;--bg:#f6f7f9}
+@media(prefers-color-scheme:dark){:root{--bg:#17202a;--text:#f6f7f9}}
+html,body{margin:0;height:100%;font-family:system-ui,sans-serif;background:var(--bg);color:var(--text,var(--ink))}
+#intro{padding:15vh 24px;text-align:center}
+button{font:600 17px system-ui;border:0;border-radius:12px;padding:14px 18px;background:var(--tape);color:var(--ink)}
+button:disabled{opacity:.5}
+#ui{display:none;position:fixed;inset:0;color:#fff}
+svg{position:absolute;inset:0;width:100%;height:100%}
+#value{position:absolute;top:calc(24px + env(safe-area-inset-top));left:50%;transform:translateX(-50%);background:var(--tape);color:var(--ink);padding:10px 20px;border-radius:12px;font-size:28px;font-weight:700;white-space:nowrap}
+#hint{position:absolute;bottom:calc(150px + env(safe-area-inset-bottom));width:100%;text-align:center;text-shadow:0 1px 4px #000}
+#bar{position:absolute;bottom:calc(24px + env(safe-area-inset-bottom));width:100%;display:flex;flex-wrap:wrap;justify-content:center;gap:10px}
+</style>
+</head>
+<body>
+<div id="intro">
+  <h1>Regla AR</h1>
+  <p id="status">Revisando tu dispositivo…</p>
+  <button id="start" disabled>Abrir cámara</button>
+</div>
+<div id="ui">
+  <svg>
+    <line id="line" stroke="#ffd43b" stroke-width="5"/>
+    <circle id="a" r="8" fill="#ffd43b"/>
+    <circle id="b" r="8" fill="#ffd43b"/>
+    <circle cx="50%" cy="50%" r="2.5" fill="#fff"/>
+    <circle id="aim" r="16" fill="none" stroke="#fff" stroke-width="3"/>
+  </svg>
+  <div id="value">0.0 cm</div>
+  <div id="hint"></div>
+  <div id="bar">
+    <button id="mark">Marcar punto</button>
+    <button id="unit">cm / pulg</button>
+    <button id="reset">Borrar</button>
+    <button id="exit">Cerrar</button>
+  </div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+let session, points = [], hit = null, inches = false, buf = [];
+const median = k => buf.map(p => p[k]).sort((a, b) => a - b)[buf.length >> 1];
+
+(async () => {
+  const ok = isSecureContext && navigator.xr &&
+    await navigator.xr.isSessionSupported('immersive-ar').catch(() => false);
+  $('start').disabled = !ok;
+  $('status').textContent = ok
+    ? 'Mide objetos reales en centímetros o pulgadas.'
+    : 'La realidad aumentada no está disponible aquí. Usa Chrome en un Android con ARCore y abre la página con https.';
+})();
+
+$('start').onclick = async () => {
+  try {
+    session = await navigator.xr.requestSession('immersive-ar', {
+      requiredFeatures: ['hit-test', 'dom-overlay'],
+      domOverlay: { root: $('ui') }
+    });
+    $('ui').style.display = 'block';
+    $('intro').style.display = 'none';
+    points = []; hit = null; buf = [];
+    session.onend = () => {
+      $('ui').style.display = 'none';
+      $('intro').style.display = 'block';
+    };
+    const gl = document.createElement('canvas').getContext('webgl', { xrCompatible: true });
+    await gl.makeXRCompatible();
+    session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
+    const space = await session.requestReferenceSpace('local');
+    const viewer = await session.requestReferenceSpace('viewer');
+    const source = await session.requestHitTestSource({ space: viewer, entityTypes: ['plane', 'point'] });
+    const draw = (time, frame) => {
+      session.requestAnimationFrame(draw);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, session.renderState.baseLayer.framebuffer);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      const pose = frame.getViewerPose(space);
+      if (!pose) { hit = null; buf = []; return; }
+      const result = frame.getHitTestResults(source)[0];
+      const p = result && result.getPose(space);
+      const q = p && p.transform.position;
+      const last = buf[buf.length - 1];
+      // Start over if the aim moved more than 1.5 cm between frames
+      if (!q || (last && Math.hypot(q.x - last.x, q.y - last.y, q.z - last.z) > 0.015)) buf = [];
+      if (q) buf.push({ x: q.x, y: q.y, z: q.z });
+      if (buf.length > 15) buf.shift();
+      hit = q ? { x: median('x'), y: median('y'), z: median('z') } : null;
+      render(pose.views[0]);
+    };
+    session.requestAnimationFrame(draw);
+  } catch (e) {
+    if (session) session.end().catch(() => {});
+    $('status').textContent = 'No se pudo iniciar la realidad aumentada: ' + e.message;
+  }
+};
+
+// Column-major 4x4 matrix times vector
+const mul = (m, v) => [0, 1, 2, 3].map(r =>
+  m[r] * v[0] + m[r + 4] * v[1] + m[r + 8] * v[2] + m[r + 12] * v[3]);
+
+function project(p, view) {
+  const c = mul(view.projectionMatrix, mul(view.transform.inverse.matrix, [p.x, p.y, p.z, 1]));
+  if (c[3] <= 0) return null;
+  return [(c[0] / c[3] + 1) / 2 * innerWidth, (1 - c[1] / c[3]) / 2 * innerHeight];
+}
+
+function dot(id, xy) {
+  $(id).style.display = xy ? '' : 'none';
+  if (xy) { $(id).setAttribute('cx', xy[0]); $(id).setAttribute('cy', xy[1]); }
+}
+
+function render(view) {
+  const [start, end = hit] = points;
+  const a = start && project(start, view);
+  const b = end && start && project(end, view);
+  dot('a', a); dot('b', b);
+  dot('aim', [innerWidth / 2, innerHeight / 2]);
+  $('aim').setAttribute('stroke', buf.length >= 10 ? '#40c057' : hit ? '#ffd43b' : '#fff');
+  $('line').style.display = a && b ? '' : 'none';
+  if (a && b) ['x1', 'y1', 'x2', 'y2'].forEach((k, i) => $('line').setAttribute(k, [...a, ...b][i]));
+  const m = start && end ? Math.hypot(end.x - start.x, end.y - start.y, end.z - start.z) : 0;
+  $('value').textContent = start && !end ? '—' :
+    inches ? (m * 39.3701).toFixed(1) + ' pulg' : (m * 100).toFixed(1) + ' cm';
+  $('hint').textContent = !hit ? 'Mueve el teléfono despacio para detectar una superficie'
+    : points.length < 2 && buf.length < 10 ? 'Mantén quieto hasta que el círculo esté verde'
+    : points.length === 0 ? 'Apunta al primer punto y márcalo'
+    : points.length === 1 ? 'Apunta al segundo punto y márcalo' : 'Listo';
+}
+
+$('mark').onclick = () => {
+  if (!hit || buf.length < 10) return;
+  if (points.length === 2) points = [];
+  points.push({ x: hit.x, y: hit.y, z: hit.z });
+};
+$('unit').onclick = () => inches = !inches;
+$('reset').onclick = () => points = [];
+$('exit').onclick = () => session.end();
+</script>
+</body>
+</html>
